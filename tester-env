@@ -1,0 +1,364 @@
+#!/usr/bin/env bash
+# tester-env CLI for Sure (we-promise/sure v2026.12.9,
+# commit 11516da1e529cd6d335cc74040d152585cdf84a2).
+#
+# Deploys Sure from editable source in Docker using upstream's multi-stage
+# Dockerfile (Ruby 3.4.13 + Rails 8.1 + PostgreSQL 16 + Redis + Sidekiq).
+#
+# All commands accept --run-id <id> and --port <port>. RUN_ID scopes compose
+# project, containers, and volumes only; IMAGE_TAG scopes the image name.
+set -euo pipefail
+
+SCRIPT_DIR=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+COMPOSE_FILE="$SCRIPT_DIR/docker-compose.tester-env.yml"
+
+IMAGE_NAME="${IMAGE_TAG:-tester-env-sure:dev}"
+RUN_ID="${RUN_ID:-}"
+PORT="${PORT:-3000}"
+
+APP_URL="${TESTER_ENV_BROWSER_ORIGIN:-http://localhost:${PORT}}"
+LOCAL_URL="http://127.0.0.1:${PORT}"
+
+ADMIN_EMAIL="${SURE_ADMIN_EMAIL:-admin@example.com}"
+ADMIN_PASSWORD="${SURE_ADMIN_PASSWORD:-Password1!}"
+PARTNER_EMAIL="${SURE_PARTNER_EMAIL:-partner@example.com}"
+PARTNER_PASSWORD="${SURE_PARTNER_PASSWORD:-Password1!}"
+
+# Fixed 64-byte hex key so Active Record encryption keys derive
+# deterministically across resets and restarts.
+SECRET_KEY_BASE="${SECRET_KEY_BASE:-0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef}"
+
+log() { printf '==> %s\n' "$*"; }
+die() { printf '==> ERROR: %s\n' "$*" >&2; exit 1; }
+
+refresh_names() {
+  local suffix=""
+  if [ -n "$RUN_ID" ]; then
+    local clean_id
+    clean_id=$(printf '%s' "$RUN_ID" | tr '[:upper:]' '[:lower:]' | tr -c 'a-z0-9_-' '-')
+    suffix="-${clean_id}"
+  fi
+  PROJECT_NAME="tester-env-sure${suffix}"
+  APP_URL="${TESTER_ENV_BROWSER_ORIGIN:-http://localhost:${PORT}}"
+  LOCAL_URL="http://127.0.0.1:${PORT}"
+}
+
+compose() {
+  local commit_sha="dev"
+  if command -v git >/dev/null 2>&1 && git -C "$SCRIPT_DIR" rev-parse HEAD >/dev/null 2>&1; then
+    commit_sha=$(git -C "$SCRIPT_DIR" rev-parse HEAD)
+  fi
+  IMAGE_TAG="$IMAGE_NAME" \
+  PORT="$PORT" \
+  SECRET_KEY_BASE="$SECRET_KEY_BASE" \
+  BUILD_COMMIT_SHA="$commit_sha" \
+    docker compose -p "$PROJECT_NAME" -f "$COMPOSE_FILE" --project-directory "$SCRIPT_DIR" "$@"
+}
+
+need_docker() {
+  command -v docker >/dev/null 2>&1 || die "docker is required"
+}
+
+http_status() {
+  local method="$1" path="$2"
+  local out
+  out=$(curl -sS -o /dev/null -w '%{http_code}' -X "$method" "${LOCAL_URL}${path}" 2>/dev/null) || true
+  printf '%s' "${out:-000}"
+}
+
+wait_for_health() {
+  local deadline=$((SECONDS + 240)) status
+  log "waiting for /up on ${LOCAL_URL}"
+  while [ $SECONDS -lt $deadline ]; do
+    status=$(http_status GET /up)
+    if [ "$status" = "200" ]; then
+      log "health: UP (HTTP 200)"
+      return 0
+    fi
+    sleep 2
+  done
+  compose logs --tail 80 web 2>&1 || true
+  die "health check did not pass within 240s"
+}
+
+wait_for_worker() {
+  local deadline=$((SECONDS + 60)) running
+  log "waiting for sidekiq worker service"
+  while [ $SECONDS -lt $deadline ]; do
+    running=$(compose ps --status running --services 2>/dev/null || true)
+    if printf '%s\n' "$running" | grep -qx 'worker'; then
+      log "worker: running"
+      return 0
+    fi
+    sleep 2
+  done
+  compose logs --tail 80 worker 2>&1 || true
+  die "worker service did not become running within 60s"
+}
+
+bootstrap_admin() {
+  log "ensuring deterministic bootstrap user (${ADMIN_EMAIL})"
+  compose exec -T -e BOOTSTRAP_EMAIL="$ADMIN_EMAIL" -e BOOTSTRAP_PASSWORD="$ADMIN_PASSWORD" web \
+    bin/rails runner - <<'RUBY'
+email = ENV.fetch("BOOTSTRAP_EMAIL")
+password = ENV.fetch("BOOTSTRAP_PASSWORD")
+
+MobileDevice.shared_oauth_application
+
+user = User.find_by_email_with_legacy_fallback(email)
+if user
+  puts "Bootstrap user already exists: #{user.email} (role=#{user.role})"
+else
+  ActiveRecord::Base.transaction do
+    User.lock_first_user_role!
+    role = User.role_for_new_family_creator
+    family = Family.create!(
+      name: "Demo Family",
+      currency: "USD",
+      locale: "en",
+      country: "US",
+      timezone: "America/New_York",
+      date_format: "%m-%d-%Y",
+      auto_sync_on_login: false
+    )
+    user = family.users.create!(
+      email: email,
+      password: password,
+      password_confirmation: password,
+      first_name: "Admin",
+      last_name: "User",
+      role: role,
+      onboarded_at: Time.current,
+      set_onboarding_goals_at: Time.current,
+      set_onboarding_preferences_at: Time.current
+    )
+  end
+  puts "Created bootstrap user: #{user.email} (role=#{user.role})"
+end
+RUBY
+}
+
+cmd_deploy() {
+  need_docker
+  log "image ${IMAGE_NAME}"
+  log "compose project ${PROJECT_NAME}, port ${PORT}, browser origin ${APP_URL}"
+  DOCKER_BUILDKIT=1 compose build web
+  compose up -d --no-build --remove-orphans
+  wait_for_health
+  wait_for_worker
+  bootstrap_admin
+  log "Sure is up: ${APP_URL} (local ${LOCAL_URL})"
+  log "login: ${ADMIN_EMAIL} / ${ADMIN_PASSWORD}"
+}
+
+cmd_seed() {
+  need_docker
+  wait_for_health
+  wait_for_worker
+  log "seeding deterministic Sure dataset (tester-env-seed.rb)"
+  compose exec -T \
+    -e SURE_ADMIN_EMAIL="$ADMIN_EMAIL" \
+    -e SURE_ADMIN_PASSWORD="$ADMIN_PASSWORD" \
+    -e SURE_PARTNER_EMAIL="$PARTNER_EMAIL" \
+    -e SURE_PARTNER_PASSWORD="$PARTNER_PASSWORD" \
+    web bin/rails runner - < "$SCRIPT_DIR/tester-env-seed.rb"
+  log "seed: PASS"
+}
+
+cmd_verify() {
+  need_docker
+  local up_status login_status running
+  up_status=$(http_status GET /up)
+  [ "$up_status" = "200" ] || die "/up returned HTTP ${up_status} (expected 200)"
+
+  login_status=$(http_status GET /sessions/new)
+  [ "$login_status" = "200" ] || die "/sessions/new returned HTTP ${login_status} (expected 200)"
+
+  running=$(compose ps --status running --services 2>/dev/null || true)
+  for svc in db redis web worker; do
+    printf '%s\n' "$running" | grep -qx "$svc" || die "service '${svc}' is not running"
+  done
+
+  log "verifying seeded DB state and deterministic fingerprint"
+  compose exec -T \
+    -e SURE_ADMIN_EMAIL="$ADMIN_EMAIL" \
+    -e SURE_ADMIN_PASSWORD="$ADMIN_PASSWORD" \
+    -e SURE_PARTNER_EMAIL="$PARTNER_EMAIL" \
+    -e SURE_PARTNER_PASSWORD="$PARTNER_PASSWORD" \
+    web bin/rails runner - < "$SCRIPT_DIR/tester-env-verify.rb"
+
+  python3 - "$LOCAL_URL" "$ADMIN_EMAIL" "$ADMIN_PASSWORD" "$PARTNER_EMAIL" "$PARTNER_PASSWORD" <<'PY'
+import http.cookiejar
+import re
+import sys
+import urllib.parse
+import urllib.request
+
+base_url, admin_email, admin_pw, partner_email, partner_pw = sys.argv[1:6]
+
+def login_and_opener(email, password):
+    cj = http.cookiejar.CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+    with opener.open(f"{base_url}/sessions/new", timeout=15) as resp:
+        if resp.status != 200:
+            raise SystemExit(f"GET /sessions/new returned {resp.status}")
+        html = resp.read().decode("utf-8", errors="replace")
+
+    match = re.search(r'<meta\s+name="csrf-token"\s+content="([^"]+)"', html)
+    if not match:
+        match = re.search(r'name="authenticity_token"\s+value="([^"]+)"', html)
+    if not match:
+        raise SystemExit("Could not find CSRF token on /sessions/new")
+    csrf_token = match.group(1)
+
+    payload = urllib.parse.urlencode({
+        "authenticity_token": csrf_token,
+        "email": email,
+        "password": password,
+    }).encode("utf-8")
+    req = urllib.request.Request(
+        f"{base_url}/sessions",
+        data=payload,
+        method="POST",
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+    )
+    with opener.open(req, timeout=15) as resp:
+        final_url = resp.geturl()
+        if resp.status != 200:
+            raise SystemExit(f"POST /sessions ended with HTTP {resp.status} at {final_url}")
+    parsed = urllib.parse.urlparse(final_url)
+    if parsed.path in ("/sessions/new", "/sessions", "/onboarding", "/registrations/new"):
+        raise SystemExit(f"Login for {email} did not reach dashboard; landed on {final_url}")
+    return opener
+
+def assert_page(opener, path, expected_terms, excluded_terms=()):
+    with opener.open(f"{base_url}{path}", timeout=20) as resp:
+        final_path = urllib.parse.urlparse(resp.geturl()).path
+        if resp.status != 200:
+            raise SystemExit(f"GET {path} returned HTTP {resp.status}")
+        if final_path == "/sessions/new":
+            raise SystemExit(f"GET {path} redirected to /sessions/new")
+        html = resp.read().decode("utf-8", errors="replace")
+    for term in expected_terms:
+        if term not in html:
+            raise SystemExit(f"GET {path} missing expected text {term!r}")
+    for term in excluded_terms:
+        if term in html:
+            raise SystemExit(f"GET {path} unexpectedly contained {term!r}")
+
+admin_op = login_and_opener(admin_email, admin_pw)
+assert_page(admin_op, "/", ["Family Checking", "Emergency High-Yield Savings", "Home Mortgage", "Primary Residence", "Retirement Brokerage"])
+assert_page(admin_op, "/accounts", ["Family Checking", "Retirement Brokerage", "Home Mortgage"], excluded_terms=["Jordan Personal Checking"])
+assert_page(admin_op, "/transactions", ["Blue Bottle Coffee", "Farmer&#39;s Market Cash", "Reimbursed Team Lunch"])
+assert_page(admin_op, "/transactions?per_page=50", ["Acme Corp Payroll", "Whole Foods Market", "ConEd Electric", "Farmer&#39;s Market Cash"])
+assert_page(admin_op, "/categories", ["Groceries", "Utilities", "Travel"])
+assert_page(admin_op, "/tags", ["shared-household", "vacation-2026"])
+assert_page(admin_op, "/rules", ["Everyday Merchants", "Blue Bottle", "StreamFlix"])
+assert_page(admin_op, "/budgets", ["Groceries", "Utilities"])
+assert_page(admin_op, "/goals", ["Emergency Fund", "Summer Vacation", "Home Improvement Reserve"])
+assert_page(admin_op, "/bills", ["ConEd Electric", "Metro Transit Pass", "StreamFlix"])
+
+partner_op = login_and_opener(partner_email, partner_pw)
+assert_page(partner_op, "/accounts", ["Jordan Personal Checking", "Family Checking", "Rewards Credit Card"])
+
+print("verify: authenticated UI pages OK for admin & partner")
+PY
+  log "verify: PASS (services running, DB seeded state + fingerprint + UI routes OK)"
+}
+
+cmd_reset() {
+  need_docker
+  log "stopping ${PROJECT_NAME} and removing volumes (app-storage, postgres-data, redis-data)"
+  compose down -v --remove-orphans >/dev/null 2>&1 || true
+  log "reset complete (image ${IMAGE_NAME} preserved)"
+}
+
+cmd_stop() {
+  need_docker
+  log "stopping ${PROJECT_NAME} (data volumes preserved)"
+  compose stop >/dev/null
+  log "stopped"
+}
+
+cmd_status() {
+  need_docker
+  log "project: ${PROJECT_NAME}"
+  compose ps 2>/dev/null || log "no compose state"
+  local up_code login_code
+  up_code=$(http_status GET /up)
+  login_code=$(http_status GET /sessions/new)
+  log "health (/up): HTTP ${up_code}"
+  log "login (/sessions/new): HTTP ${login_code}"
+  log "url: ${LOCAL_URL} (browser origin ${APP_URL})"
+  log "login: ${ADMIN_EMAIL} / ${ADMIN_PASSWORD}"
+  log "image: ${IMAGE_NAME}"
+}
+
+cmd_logs() {
+  need_docker
+  local service="${1:-}"
+  if [ -n "$service" ]; then
+    compose logs -f --tail=200 "$service"
+  else
+    compose logs -f --tail=100
+  fi
+}
+
+usage() {
+  cat <<EOF
+Usage: ./tester-env <command> [--run-id ID] [--port PORT]
+
+Commands:
+  deploy   Build image from editable source, start db+redis+web+worker, wait for
+           /up + worker, and ensure deterministic bootstrap admin user.
+  seed     Populate Demo Family with deterministic, idempotent financial data.
+  verify   Assert services running, seeded DB invariants/fingerprint, and
+           authenticated UI views for admin & partner.
+  reset    Stop and remove containers + data volumes (image preserved).
+  stop     Stop containers, preserving data volumes.
+  status   Show compose status, health/login HTTP codes, URL, and credentials.
+  logs     Follow container logs; optionally pass a service (web|worker|db|redis).
+  help     Show this help message.
+
+Environment:
+  IMAGE_TAG                    Image name (default tester-env-sure:dev)
+  RUN_ID                       Scopes compose project, containers, and volumes
+  PORT                         Host port for web service (default 3000)
+  TESTER_ENV_BROWSER_ORIGIN    Browser-visible origin (default http://localhost:PORT)
+  SURE_ADMIN_EMAIL             Bootstrap admin email (default admin@example.com)
+  SURE_ADMIN_PASSWORD          Bootstrap admin password (default Password1!)
+  SECRET_KEY_BASE              Fixed 64-byte hex key for deterministic encryption
+EOF
+}
+
+main() {
+  local command="" positional=()
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --run-id) RUN_ID="${2:-}"; shift 2 ;;
+      --run-id=*) RUN_ID="${1#*=}"; shift ;;
+      --port) PORT="${2:-}"; shift 2 ;;
+      --port=*) PORT="${1#*=}"; shift ;;
+      -h|--help) usage; exit 0 ;;
+      *) positional+=("$1"); shift ;;
+    esac
+  done
+  command="${positional[0]:-help}"
+  set -- "${positional[@]:1}"
+
+  refresh_names
+
+  case "$command" in
+    deploy) cmd_deploy ;;
+    seed) cmd_seed ;;
+    verify) cmd_verify ;;
+    reset) cmd_reset ;;
+    stop) cmd_stop ;;
+    status) cmd_status ;;
+    logs) cmd_logs "${1:-}" ;;
+    help) usage ;;
+    *) usage >&2; exit 2 ;;
+  esac
+}
+
+main "$@"

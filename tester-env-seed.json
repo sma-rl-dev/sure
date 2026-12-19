@@ -1,0 +1,142 @@
+{
+  "schema_version": 1,
+  "app": "sure",
+  "seed_profile": "miller-household",
+  "source": "Sure tag v2026.12.9 (11516da1e529cd6d335cc74040d152585cdf84a2)",
+  "seed_command": "./tester-env seed",
+  "verify_command": "./tester-env verify",
+  "reset_command": "./tester-env reset && ./tester-env deploy",
+  "seed_implementation": [
+    "tester-env-seed.rb",
+    "tester-env-verify.rb",
+    "tester-env"
+  ],
+  "credentials": {
+    "admin": {
+      "email": "admin@example.com",
+      "password": "Password1!",
+      "name": "Admin Miller",
+      "role": "super_admin",
+      "notes": "Owns 6 household accounts; preview_features_enabled=true; onboarded_at set."
+    },
+    "partner": {
+      "email": "partner@example.com",
+      "password": "Password1!",
+      "name": "Jordan Miller",
+      "role": "member",
+      "notes": "Owns Jordan Personal Checking (unshared); has full_control on Family Checking, read_write on Emergency High-Yield Savings, read_only on Rewards Credit Card, Retirement Brokerage, Primary Residence, and Home Mortgage; preview_features_enabled=true."
+    }
+  },
+  "notes": [
+    "tester-env-seed.rb is idempotent: it cleans existing Family/Security/ExchangeRate/Setting/InviteCode records and clears Rails cache + Sidekiq scheduled/retry/active queues before populating Demo Family.",
+    "All dates are anchored to SURE_SEED_DATE (defaulting to Date.current, verified at 2026-12-19) with deterministic month/day offsets and fixed amounts.",
+    "No ONCHAIN_DEMO_WALLETS, Yahoo Finance, Plaid, SimpleFIN, or AI provider calls are used; VTI and BND securities use local Security::Price records and synchronous Sync#perform.",
+    "Both users enable preview_features_enabled=true so Goals, Bills (/bills), Cash Flow, Portfolios, and Insights pages render without gating."
+  ],
+  "requirements": {
+    "login-and-multi-user-roles": {
+      "status": "present",
+      "evidence": "Demo Family has super_admin (admin@example.com / Password1!) and member (partner@example.com / Password1!), both onboarded with preview_features_enabled=true."
+    },
+    "multi-account-types-and-sharing": {
+      "status": "present",
+      "evidence": "7 accounts across Depository (checking & savings), CreditCard, Investment, Property, and Loan: admin accesses 6 household accounts ($155,753.97 net worth); partner accesses all 7 including private Jordan Personal Checking ($1,850.00) and mixed AccountShare tiers (full_control, read_write, read_only)."
+    },
+    "investment-holdings-and-prices": {
+      "status": "present",
+      "evidence": "Retirement Brokerage ($22,000.00 total: $1,500.00 cash + $20,500.00 holdings) holds 60 VTI ($250 cost -> $280 price, $16,800.00) and 50 BND ($70 cost -> $74 price, $3,700.00) backed by local Security::Price rows."
+    },
+    "loan-amortization-and-property": {
+      "status": "present",
+      "evidence": "Primary Residence ($420,000.00 current anchor from $410,000.00 opening) and Home Mortgage ($310,000.00 initial 5.75% 360mo fixed, amortized via principal_only_transfers payments to $308,034.62)."
+    },
+    "transactions-transfers-and-edge-cases": {
+      "status": "present",
+      "evidence": "79 entries across 3+ months including payroll inflows, freelance income, expenses, internal transfers, credit card payments, uncategorized/untagged/no-merchant 'Farmer's Market Cash' ($35.00), and excluded 'Reimbursed Team Lunch' ($28.50)."
+    },
+    "categories-tags-and-merchants": {
+      "status": "present",
+      "evidence": "14 categories (with Housing and Food & Dining parent/child hierarchies plus empty zero-spend Travel category), 5 tags (including unused vacation-2026 tag), and 8 FamilyMerchant records."
+    },
+    "rules-and-rule-groups": {
+      "status": "present",
+      "evidence": "2 rule groups ('Everyday Merchants', 'Subscriptions') and 6 rules including active 'Blue Bottle -> Coffee Shops', 'Whole Foods -> Groceries', ungrouped 'Large Household Expense Tag', and paused 'StreamFlix -> Entertainment' (active=false)."
+    },
+    "monthly-budgets": {
+      "status": "present",
+      "evidence": "Previous and current month household budgets initialized ($3,150.00 budgeted_spending across 10 expense categories including $0.00 Travel edge case) with Budget::RolloverCalculator recomputed."
+    },
+    "savings-goals-and-pledges": {
+      "status": "present",
+      "evidence": "5 goals covering active ('Emergency Fund' $20,000 target with 1 open $500 pledge, 'Summer Vacation' $6,000 target, 'Home Improvement Reserve' $5,000 no target_date), paused ('Kitchen Appliance Upgrade'), and completed ('Laptop Replacement')."
+    },
+    "recurring-bills-and-subscriptions": {
+      "status": "present",
+      "evidence": "5 recurring series covering paid this month ('ConEd Electric' $152.00), overdue ('Metro Transit Pass' $127.00), upcoming subscription ('StreamFlix' $18.99 autopay), income ('Acme Corp Payroll' $4,500.00 paid), and paused ('Annual Cloud Backup' $99.00)."
+    },
+    "determinism-and-clean-verification": {
+      "status": "present",
+      "evidence": "SEED_FINGERPRINT and VERIFY_FINGERPRINT match identically (39ec5475a3e6e5d419b0183d3c1e9e3debc11f0b319f8530efc0f7cf46e4c813 at anchor 2026-12-19) across repeated seeds and full reset+deploy+seed cycles; ./tester-env verify exits non-zero as UNSEEDED when run before ./tester-env seed."
+    }
+  },
+  "facts": {
+    "anchor_date": "2026-12-19",
+    "seed_fingerprint": "39ec5475a3e6e5d419b0183d3c1e9e3debc11f0b319f8530efc0f7cf46e4c813",
+    "admin_net_worth": "155753.97",
+    "counts": {
+      "users": 2,
+      "accounts": 7,
+      "entries": 79,
+      "categories": 14,
+      "tags": 5,
+      "merchants": 8,
+      "rule_groups": 2,
+      "rules": 6,
+      "budgets": 2,
+      "goals": 5,
+      "recurring_transactions": 5
+    },
+    "accounts": {
+      "Emergency High-Yield Savings": { "type": "Depository", "balance": "16627.50" },
+      "Family Checking": { "type": "Depository", "balance": "5423.64" },
+      "Home Mortgage": { "type": "Loan", "balance": "308034.62" },
+      "Jordan Personal Checking": { "type": "Depository", "balance": "1850.00" },
+      "Primary Residence": { "type": "Property", "balance": "420000.00" },
+      "Retirement Brokerage": { "type": "Investment", "balance": "22000.00", "cash": "1500.00", "holdings": "20500.00" },
+      "Rewards Credit Card": { "type": "CreditCard", "balance": "262.55" }
+    },
+    "categories": [
+      "Coffee Shops",
+      "Entertainment",
+      "Food & Dining",
+      "Freelance",
+      "Groceries",
+      "Healthcare",
+      "Housing",
+      "Mortgage & Rent",
+      "Restaurants",
+      "Salary",
+      "Shopping",
+      "Transportation",
+      "Travel",
+      "Utilities"
+    ],
+    "tags": [
+      "recurring",
+      "reimbursable",
+      "shared-household",
+      "tax-deductible",
+      "vacation-2026"
+    ],
+    "merchants": [
+      "Acme Corp",
+      "Blue Bottle Coffee",
+      "City Pharmacy",
+      "ConEd Electric",
+      "Metro Transit",
+      "StreamFlix",
+      "Trader Joe's",
+      "Whole Foods Market"
+    ]
+  }
+}

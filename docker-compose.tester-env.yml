@@ -1,0 +1,102 @@
+# tester-env compose configuration for Sure (we-promise/sure v2026.12.9).
+#
+# Mirrors upstream compose.example.yml service topology (web + sidekiq worker +
+# postgres:16 + redis) while building from local editable source via Dockerfile
+# and disabling external market/AI/Plaid/telemetry/SSL requirements for
+# deterministic offline testing. Driven by ./tester-env.
+
+x-rails-env: &rails_env
+  POSTGRES_USER: sure_user
+  POSTGRES_PASSWORD: sure_password
+  POSTGRES_DB: sure_production
+  DB_HOST: db
+  DB_PORT: "5432"
+  REDIS_URL: redis://redis:6379/1
+  SECRET_KEY_BASE: ${SECRET_KEY_BASE:?SECRET_KEY_BASE is required}
+  SELF_HOSTED: "true"
+  RAILS_FORCE_SSL: "false"
+  RAILS_ASSUME_SSL: "false"
+  ONBOARDING_STATE: "open"
+  MARKET_DATA_SYNC_ENABLED: "0"
+  AUTO_SYNC_ENABLED: "0"
+  POSTHOG_FEEDBACK_ENABLED: "false"
+  POSTHOG_KEY: ""
+  OPENAI_ACCESS_TOKEN: ""
+  SENTRY_DSN: ""
+  SMTP_ADDRESS: ""
+  EXCHANGE_RATE_PROVIDER: ""
+  SECURITIES_PROVIDER: ""
+  SECURITIES_PROVIDERS: ""
+  RAILS_LOG_LEVEL: ${RAILS_LOG_LEVEL:-info}
+
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_USER: sure_user
+      POSTGRES_PASSWORD: sure_password
+      POSTGRES_DB: sure_production
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  redis:
+    image: redis:7.0.4
+    volumes:
+      - redis-data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+
+  web:
+    image: ${IMAGE_TAG:-tester-env-sure:dev}
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        BUILD_COMMIT_SHA: ${BUILD_COMMIT_SHA:-dev}
+    pull_policy: never
+    ports:
+      - "${PORT:-3000}:3000"
+    volumes:
+      - app-storage:/rails/storage
+    depends_on:
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      <<: *rails_env
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:3000/up || exit 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+      start_period: 15s
+
+  worker:
+    image: ${IMAGE_TAG:-tester-env-sure:dev}
+    pull_policy: never
+    command: ["bundle", "exec", "sidekiq"]
+    volumes:
+      - app-storage:/rails/storage
+    depends_on:
+      web:
+        condition: service_healthy
+      db:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    environment:
+      <<: *rails_env
+
+volumes:
+  app-storage:
+  postgres-data:
+  redis-data:
